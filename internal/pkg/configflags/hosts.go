@@ -24,23 +24,28 @@ package configflags
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/spf13/pflag"
+	"github.com/spf13/viper"
 
 	"github.com/windvalley/gossh/pkg/util"
 )
 
 const (
-	flagHostsFile = "hosts.inventory"
-	flagHostsPort = "hosts.port"
-	flagHostsList = "hosts.list"
+	flagHostsFile     = "hosts.inventory"
+	flagHostsPort     = "hosts.port"
+	flagHostsList     = "hosts.list"
+	flagHostsExcludes = "excludes"
+	cfgHostsExcludes  = "hosts.excludes"
 )
 
 // Hosts ...
 type Hosts struct {
-	Inventory string `json:"inventory" mapstructure:"inventory"`
-	Port      int    `json:"port" mapstructure:"port"`
-	List      bool   `json:"list" mapstructure:"list"`
+	Inventory string   `json:"inventory" mapstructure:"inventory"`
+	Port      int      `json:"port" mapstructure:"port"`
+	List      bool     `json:"list" mapstructure:"list"`
+	Excludes  []string `json:"excludes" mapstructure:"excludes"`
 }
 
 // NewHosts ...
@@ -49,6 +54,7 @@ func NewHosts() *Hosts {
 		Inventory: "",
 		Port:      22,
 		List:      false,
+		Excludes:  []string{},
 	}
 }
 
@@ -75,10 +81,31 @@ func (h *Hosts) AddFlagsTo(fs *pflag.FlagSet) {
 		h.List,
 		"outputs a list of target hosts, and does not do anything else",
 	)
+	fs.StringSliceVarP(
+		&h.Excludes,
+		flagHostsExcludes,
+		"",
+		h.Excludes,
+		`hosts (IP, hostname or alias) to exclude from target hosts
+(e.g. --excludes 192.168.3.30,host1)`,
+	)
+
+	// Also allow the flag to be set by 'hosts.excludes' in the configuration file.
+	_ = viper.BindPFlag(cfgHostsExcludes, fs.Lookup(flagHostsExcludes))
 }
 
 // Complete ...
 func (h *Hosts) Complete() error {
+	excludes := make([]string, 0)
+	for _, s := range h.Excludes {
+		item := strings.TrimSpace(s)
+		if item != "" {
+			excludes = append(excludes, item)
+		}
+	}
+
+	h.Excludes = excludes
+
 	return nil
 }
 

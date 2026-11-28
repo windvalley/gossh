@@ -155,6 +155,8 @@ Flags:
   -i, --hosts.inventory string          file that holds the target hosts
   -P, --hosts.port int                  port of the target hosts (default 22)
   -l, --hosts.list                      outputs a list of target hosts, and does not do anything else
+      --excludes strings                hosts (IP, hostname or alias) to exclude from target hosts
+                                        (e.g. --excludes 192.168.3.30,host1)
   -s, --run.sudo                        use sudo to execute commands/script or fetch files/dirs
   -U, --run.as-user string              run via sudo as this user (default "root")
   -L, --run.lang string                 specify i18n while executing command

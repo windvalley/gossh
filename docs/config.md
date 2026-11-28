@@ -53,6 +53,10 @@ hosts:
   # Default: 22
   port: 22
 
+  # Hosts (IP, hostname or alias) to exclude from target hosts.
+  # Default: []
+  excludes: []
+
 run:
   # Use sudo to run task.
   # Default: false

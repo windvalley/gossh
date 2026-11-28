@@ -392,7 +392,13 @@ func (t *Task) ListHosts() ([]string, error) {
 					return nil, fmt.Errorf("invalid host pattern: %s", err)
 				}
 
-				hosts = append(hosts, hostList...)
+				for _, v := range hostList {
+					if t.isExcludedHost(v, v) {
+						continue
+					}
+
+					hosts = append(hosts, v)
+				}
 			}
 		}
 
@@ -405,10 +411,27 @@ func (t *Task) ListHosts() ([]string, error) {
 	}
 
 	for _, v := range inventory.DeDuplHosts(targetHosts) {
+		if t.isExcludedHost(v.Alias, v.Host) {
+			continue
+		}
+
 		hosts = append(hosts, v.Alias)
 	}
 
 	return hosts, nil
+}
+
+// isExcludedHost reports whether the host is in the exclude list of flag '--excludes'.
+func (t *Task) isExcludedHost(alias, host string) bool {
+	for _, v := range t.configFlags.Hosts.Excludes {
+		if strings.EqualFold(v, alias) || strings.EqualFold(v, host) {
+			log.Debugf("Host Excluded: '%s' is excluded by flag '--excludes'", alias)
+
+			return true
+		}
+	}
+
+	return false
 }
 
 func (t *Task) getAllHosts() ([]*batchssh.Host, error) {
@@ -432,6 +455,10 @@ func (t *Task) getAllHosts() ([]*batchssh.Host, error) {
 				}
 
 				for _, v := range hostList {
+					if t.isExcludedHost(v, v) {
+						continue
+					}
+
 					hosts = append(hosts, &batchssh.Host{
 						Alias:    v,
 						Host:     v,
@@ -460,6 +487,10 @@ func (t *Task) getAllHosts() ([]*batchssh.Host, error) {
 	}
 
 	for _, v := range inventory.DeDuplHosts(targetHosts) {
+		if t.isExcludedHost(v.Alias, v.Host) {
+			continue
+		}
+
 		var hostSSHAuths []ssh.AuthMethod
 
 		if v.Port == 0 {

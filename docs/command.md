@@ -13,6 +13,9 @@ $ gossh command host[1-3] -e "uptime" -X 10.16.0.1
 
 # Specify concurrency connections.
 $ gossh command host[1-3] -e "uptime" -c 10
+
+# Execute command on all target hosts except 192.168.3.30.
+$ gossh command all -e "date" --excludes 192.168.3.30
 ```
 
 
