@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/go-project-pkg/expandhost"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 
@@ -86,8 +87,8 @@ func (h *Hosts) AddFlagsTo(fs *pflag.FlagSet) {
 		flagHostsExcludes,
 		"",
 		h.Excludes,
-		`hosts (IP, hostname or alias) to exclude from target hosts
-(e.g. --excludes 192.168.3.30,host1)`,
+		`hosts (IP, hostname, alias, host pattern or host group) to exclude from target hosts
+(e.g. --excludes 192.168.3.165,host1,192.168.3.[166-168],webserver)`,
 	)
 
 	// Also allow the flag to be set by 'hosts.excludes' in the configuration file.
@@ -97,16 +98,31 @@ func (h *Hosts) AddFlagsTo(fs *pflag.FlagSet) {
 // Complete ...
 func (h *Hosts) Complete() error {
 	excludes := make([]string, 0)
+
 	for _, s := range h.Excludes {
 		item := strings.TrimSpace(s)
-		if item != "" {
-			excludes = append(excludes, item)
+		if item == "" {
+			continue
 		}
+
+		excludes = append(excludes, expandExcludePattern(item)...)
 	}
 
-	h.Excludes = excludes
+	h.Excludes = util.RemoveDuplStr(excludes)
 
 	return nil
+}
+
+// expandExcludePattern expands the host patterns in an exclude entry to a host
+// list, so that '--excludes' accepts the same patterns as the target hosts.
+// Entries that are not a valid pattern are kept as-is and matched literally.
+func expandExcludePattern(item string) []string {
+	hosts, err := expandhost.PatternToHosts(item)
+	if err != nil || len(hosts) == 0 {
+		return []string{item}
+	}
+
+	return hosts
 }
 
 // Validate ...

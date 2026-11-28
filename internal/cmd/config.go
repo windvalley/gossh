@@ -73,7 +73,8 @@ hosts:
   # Default: 22
   port: {{ .Hosts.Port }}
 
-  # Hosts (IP, hostname or alias) to exclude from target hosts.
+  # Hosts (IP, hostname, alias, host pattern or host group) to exclude from
+  # target hosts.
   # Default: []
   excludes: {{ .Hosts.Excludes }}
 
