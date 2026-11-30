@@ -24,23 +24,29 @@ package configflags
 
 import (
 	"fmt"
+	"strings"
 
+	"github.com/go-project-pkg/expandhost"
 	"github.com/spf13/pflag"
+	"github.com/spf13/viper"
 
 	"github.com/windvalley/gossh/pkg/util"
 )
 
 const (
-	flagHostsFile = "hosts.inventory"
-	flagHostsPort = "hosts.port"
-	flagHostsList = "hosts.list"
+	flagHostsFile     = "hosts.inventory"
+	flagHostsPort     = "hosts.port"
+	flagHostsList     = "hosts.list"
+	flagHostsExcludes = "excludes"
+	cfgHostsExcludes  = "hosts.excludes"
 )
 
 // Hosts ...
 type Hosts struct {
-	Inventory string `json:"inventory" mapstructure:"inventory"`
-	Port      int    `json:"port" mapstructure:"port"`
-	List      bool   `json:"list" mapstructure:"list"`
+	Inventory string   `json:"inventory" mapstructure:"inventory"`
+	Port      int      `json:"port" mapstructure:"port"`
+	List      bool     `json:"list" mapstructure:"list"`
+	Excludes  []string `json:"excludes" mapstructure:"excludes"`
 }
 
 // NewHosts ...
@@ -49,6 +55,7 @@ func NewHosts() *Hosts {
 		Inventory: "",
 		Port:      22,
 		List:      false,
+		Excludes:  []string{},
 	}
 }
 
@@ -75,11 +82,47 @@ func (h *Hosts) AddFlagsTo(fs *pflag.FlagSet) {
 		h.List,
 		"outputs a list of target hosts, and does not do anything else",
 	)
+	fs.StringSliceVarP(
+		&h.Excludes,
+		flagHostsExcludes,
+		"",
+		h.Excludes,
+		`hosts (IP, hostname, alias, host pattern or host group) to exclude from target hosts
+(e.g. --excludes 192.168.3.165,host1,192.168.3.[166-168],webserver)`,
+	)
+
+	// Also allow the flag to be set by 'hosts.excludes' in the configuration file.
+	_ = viper.BindPFlag(cfgHostsExcludes, fs.Lookup(flagHostsExcludes))
 }
 
 // Complete ...
 func (h *Hosts) Complete() error {
+	excludes := make([]string, 0)
+
+	for _, s := range h.Excludes {
+		item := strings.TrimSpace(s)
+		if item == "" {
+			continue
+		}
+
+		excludes = append(excludes, expandExcludePattern(item)...)
+	}
+
+	h.Excludes = util.RemoveDuplStr(excludes)
+
 	return nil
+}
+
+// expandExcludePattern expands the host patterns in an exclude entry to a host
+// list, so that '--excludes' accepts the same patterns as the target hosts.
+// Entries that are not a valid pattern are kept as-is and matched literally.
+func expandExcludePattern(item string) []string {
+	hosts, err := expandhost.PatternToHosts(item)
+	if err != nil || len(hosts) == 0 {
+		return []string{item}
+	}
+
+	return hosts
 }
 
 // Validate ...

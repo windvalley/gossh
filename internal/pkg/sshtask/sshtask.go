@@ -100,6 +100,17 @@ type Task struct {
 	// Hostname or IP or host pattern or host group from command line arguments.
 	argHosts []string
 
+	// Host groups that the exclude entries refer to, resolved once per task.
+	// The key is the lower-case exclude entry, the value is the real group name.
+	excludedGroups map[string]string
+
+	// Exclude entries that matched no host, reported after the hosts are resolved.
+	matchedExcludes map[string]bool
+
+	// Whether the unmatched exclude entries have been reported already, so that
+	// the warning is printed once even if the hosts are resolved repeatedly.
+	excludesWarned bool
+
 	command    string
 	scriptFile string
 
@@ -376,25 +387,13 @@ func (t *Task) CheckErr() error {
 }
 
 func (t *Task) ListHosts() ([]string, error) {
-	var hosts []string
-
 	if t.configFlags.Hosts.Inventory == "" {
-		if len(t.argHosts) != 0 {
-			for _, hostOrPattern := range t.argHosts {
-				hostOrPattern = strings.TrimSpace(hostOrPattern)
-
-				if hostOrPattern == "" {
-					continue
-				}
-
-				hostList, err := expandhost.PatternToHosts(hostOrPattern)
-				if err != nil {
-					return nil, fmt.Errorf("invalid host pattern: %s", err)
-				}
-
-				hosts = append(hosts, hostList...)
-			}
+		hosts, err := t.argHostsToList()
+		if err != nil {
+			return nil, err
 		}
+
+		t.warnUnmatchedExcludes()
 
 		return deDuplicate(hosts), nil
 	}
@@ -404,50 +403,190 @@ func (t *Task) ListHosts() ([]string, error) {
 		return nil, err
 	}
 
+	var hosts []string
+
 	for _, v := range inventory.DeDuplHosts(targetHosts) {
+		if t.isExcludedHost(v.Alias, v.Host) {
+			continue
+		}
+
 		hosts = append(hosts, v.Alias)
+	}
+
+	t.warnUnmatchedExcludes()
+
+	return hosts, nil
+}
+
+// argHostsToList expands the positional arguments to a host list.
+func (t *Task) argHostsToList() ([]string, error) {
+	var hosts []string
+
+	for _, hostOrPattern := range t.argHosts {
+		hostOrPattern = strings.TrimSpace(hostOrPattern)
+
+		if hostOrPattern == "" {
+			continue
+		}
+
+		hostList, err := expandhost.PatternToHosts(hostOrPattern)
+		if err != nil {
+			return nil, fmt.Errorf("invalid host pattern: %s", err)
+		}
+
+		for _, v := range hostList {
+			if t.isExcludedHost(v, v) {
+				continue
+			}
+
+			hosts = append(hosts, v)
+		}
 	}
 
 	return hosts, nil
 }
 
-func (t *Task) getAllHosts() ([]*batchssh.Host, error) {
-	var hosts []*batchssh.Host
+// isExcludedHost reports whether the host is excluded by flag '--excludes'.
+// The exclude entries are host names, IPs, host patterns or inventory group
+// names, and are matched case-insensitively against both the alias and the
+// real host of the target.
+func (t *Task) isExcludedHost(alias, host string) bool {
+	excluded := false
 
+	for _, v := range t.configFlags.Hosts.Excludes {
+		if strings.EqualFold(v, alias) || strings.EqualFold(v, host) {
+			t.markExcludeMatched(v)
+			excluded = true
+		}
+	}
+
+	if excluded {
+		log.Debugf("Host Excluded: '%s' is excluded by flag '--excludes'", alias)
+
+		return true
+	}
+
+	return t.isExcludedByGroup(host)
+}
+
+// markExcludeMatched records that an exclude entry matched a host.
+func (t *Task) markExcludeMatched(entry string) {
+	if t.matchedExcludes == nil {
+		t.matchedExcludes = make(map[string]bool)
+	}
+
+	t.matchedExcludes[strings.ToLower(entry)] = true
+}
+
+// warnUnmatchedExcludes reports the exclude entries that match no host, which
+// usually means a typo in flag '--excludes'.
+func (t *Task) warnUnmatchedExcludes() {
+	if t.excludesWarned {
+		return
+	}
+
+	t.excludesWarned = true
+
+	var unmatched []string
+
+	for _, v := range t.configFlags.Hosts.Excludes {
+		if t.matchedExcludes[strings.ToLower(v)] {
+			continue
+		}
+
+		if len(t.excludedGroups) != 0 {
+			if _, ok := t.excludedGroups[strings.ToLower(v)]; ok {
+				continue
+			}
+		}
+
+		unmatched = append(unmatched, v)
+	}
+
+	if len(unmatched) != 0 {
+		log.Warnf(
+			"flag '--excludes': %d of %d entries matched no target host: %s",
+			len(unmatched),
+			len(t.configFlags.Hosts.Excludes),
+			strings.Join(unmatched, ", "),
+		)
+	}
+}
+
+// isExcludedByGroup reports whether the host belongs to a group that is
+// listed in flag '--excludes'.
+func (t *Task) isExcludedByGroup(host string) bool {
+	if len(t.excludedGroups) == 0 {
+		return false
+	}
+
+	excluded := false
+
+	for entry, groupName := range t.excludedGroups {
+		for _, v := range inventory.GetHostsByGroup(groupName) {
+			if strings.EqualFold(v.Alias, host) || strings.EqualFold(v.Host, host) {
+				t.markExcludeMatched(entry)
+				excluded = true
+
+				log.Debugf("Host Excluded: '%s' is excluded by group '%s' of flag '--excludes'", host, groupName)
+
+				break
+			}
+		}
+	}
+
+	return excluded
+}
+
+// resolveExcludedGroups detects which exclude entries are inventory group
+// names, so that '--excludes' also accepts host groups.
+func (t *Task) resolveExcludedGroups() {
+	t.excludedGroups = make(map[string]string)
+
+	if t.configFlags.Hosts.Inventory == "" {
+		return
+	}
+
+	for _, v := range t.configFlags.Hosts.Excludes {
+		groupName, ok := findGroupName(v)
+		if !ok {
+			continue
+		}
+
+		t.excludedGroups[strings.ToLower(v)] = groupName
+
+		log.Debugf("Flag '--excludes': '%s' is a host group", v)
+	}
+}
+
+// findGroupName looks up an inventory group name case-insensitively.
+func findGroupName(name string) (string, bool) {
+	for _, v := range inventory.GetGroupNames() {
+		if strings.EqualFold(v, name) {
+			return v, true
+		}
+	}
+
+	return "", false
+}
+
+func (t *Task) getAllHosts() ([]*batchssh.Host, error) {
 	helpErr := errors.New(
 		"need target hosts, you can specify hosts file by flag '-i', provide host/pattern/group as positional arguments")
 
 	if t.configFlags.Hosts.Inventory == "" {
-		if len(t.argHosts) != 0 {
-			for _, hostOrPattern := range t.argHosts {
-				hostOrPattern = strings.TrimSpace(hostOrPattern)
-
-				if hostOrPattern == "" {
-					continue
-				}
-
-				hostList, err := expandhost.PatternToHosts(hostOrPattern)
-				if err != nil {
-					return nil, fmt.Errorf("invalid host pattern: %s", err)
-				}
-
-				for _, v := range hostList {
-					hosts = append(hosts, &batchssh.Host{
-						Alias:    v,
-						Host:     v,
-						Port:     t.configFlags.Hosts.Port,
-						User:     t.defaultUser,
-						Password: t.defaultPass,
-						Keys:     t.defaultIdentityFiles,
-						SSHAuths: t.defaultSSHAuthMethods,
-					})
-				}
-			}
-
-			return deDuplSSHHosts(hosts), nil
+		if len(t.argHosts) == 0 {
+			return nil, helpErr
 		}
 
-		return nil, helpErr
+		hosts, err := t.argHostsToSSHHosts()
+		if err != nil {
+			return nil, err
+		}
+
+		t.warnUnmatchedExcludes()
+
+		return deDuplSSHHosts(hosts), nil
 	}
 
 	targetHosts, err := t.getInventoryHosts()
@@ -459,56 +598,122 @@ func (t *Task) getAllHosts() ([]*batchssh.Host, error) {
 		return nil, helpErr
 	}
 
-	for _, v := range inventory.DeDuplHosts(targetHosts) {
-		var hostSSHAuths []ssh.AuthMethod
+	hosts := t.inventoryHostsToSSHHosts(targetHosts)
 
-		if v.Port == 0 {
-			v.Port = t.configFlags.Hosts.Port
-		} else {
-			log.Debugf("Host Info: individual port '%d' for '%s'", v.Port, v.Alias)
+	t.warnUnmatchedExcludes()
+
+	return hosts, nil
+}
+
+// argHostsToSSHHosts builds the ssh hosts from the positional arguments.
+func (t *Task) argHostsToSSHHosts() ([]*batchssh.Host, error) {
+	var hosts []*batchssh.Host
+
+	for _, hostOrPattern := range t.argHosts {
+		hostOrPattern = strings.TrimSpace(hostOrPattern)
+
+		if hostOrPattern == "" {
+			continue
 		}
 
-		if v.User == "" {
-			v.User = t.defaultUser
-		} else {
-			log.Debugf("Host Info: individual user '%s' for '%s'", v.User, v.Alias)
+		hostList, err := expandhost.PatternToHosts(hostOrPattern)
+		if err != nil {
+			return nil, fmt.Errorf("invalid host pattern: %s", err)
 		}
 
-		if len(v.Keys) != 0 {
-			keys := parseItentityFiles(v.Keys)
-			passphrase := getRealPass(v.Passphrase, v.Alias, "passphrase")
-			sshSigners := getSigners(keys, passphrase, "Individual")
-			if len(sshSigners) == 0 {
-				log.Debugf("Individual Auth: no valid individual identity files for '%s'", v.Alias)
-			} else {
-				hostSSHAuths = append(hostSSHAuths, ssh.PublicKeys(sshSigners...))
-				log.Debugf("Individual Auth: add individual pubkey auth for '%s'", v.Alias)
+		for _, v := range hostList {
+			if t.isExcludedHost(v, v) {
+				continue
 			}
+
+			hosts = append(hosts, &batchssh.Host{
+				Alias:    v,
+				Host:     v,
+				Port:     t.configFlags.Hosts.Port,
+				User:     t.defaultUser,
+				Password: t.defaultPass,
+				Keys:     t.defaultIdentityFiles,
+				SSHAuths: t.defaultSSHAuthMethods,
+			})
+		}
+	}
+
+	return hosts, nil
+}
+
+// inventoryHostsToSSHHosts builds the ssh hosts from the inventory hosts.
+func (t *Task) inventoryHostsToSSHHosts(targetHosts []*inventory.Host) []*batchssh.Host {
+	var hosts []*batchssh.Host
+
+	for _, v := range inventory.DeDuplHosts(targetHosts) {
+		if t.isExcludedHost(v.Alias, v.Host) {
+			continue
 		}
 
-		realPassword := ""
-		if v.Password == "" {
-			realPassword = getRealPass(t.defaultPass, v.Alias, "password")
-		} else {
-			realPassword = getRealPass(v.Password, v.Alias, "password")
-			hostSSHAuths = append(hostSSHAuths, ssh.Password(v.Password))
-			log.Debugf("Individual Auth: add individual password for '%s'", v.Alias)
-		}
-
-		hostSSHAuths = append(hostSSHAuths, t.defaultSSHAuthMethods...)
+		applyInventoryHostDefaults(v, t.configFlags.Hosts.Port, t.defaultUser)
 
 		hosts = append(hosts, &batchssh.Host{
 			Alias:    v.Alias,
 			Host:     v.Host,
 			Port:     v.Port,
 			User:     v.User,
-			Password: realPassword,
+			Password: t.getHostPassword(v),
 			Keys:     v.Keys,
-			SSHAuths: hostSSHAuths,
+			SSHAuths: t.getHostSSHAuths(v),
 		})
 	}
 
-	return hosts, nil
+	return hosts
+}
+
+// applyInventoryHostDefaults fills the host port and user with the flag values
+// when the inventory file does not define them.
+func applyInventoryHostDefaults(host *inventory.Host, defaultPort int, defaultUser string) {
+	if host.Port == 0 {
+		host.Port = defaultPort
+	} else {
+		log.Debugf("Host Info: individual port '%d' for '%s'", host.Port, host.Alias)
+	}
+
+	if host.User == "" {
+		host.User = defaultUser
+	} else {
+		log.Debugf("Host Info: individual user '%s' for '%s'", host.User, host.Alias)
+	}
+}
+
+// getHostSSHAuths returns the ssh auth methods for an inventory host.
+func (t *Task) getHostSSHAuths(host *inventory.Host) []ssh.AuthMethod {
+	var hostSSHAuths []ssh.AuthMethod
+
+	if len(host.Keys) != 0 {
+		keys := parseItentityFiles(host.Keys)
+		passphrase := getRealPass(host.Passphrase, host.Alias, "passphrase")
+		sshSigners := getSigners(keys, passphrase, "Individual")
+
+		if len(sshSigners) == 0 {
+			log.Debugf("Individual Auth: no valid individual identity files for '%s'", host.Alias)
+		} else {
+			hostSSHAuths = append(hostSSHAuths, ssh.PublicKeys(sshSigners...))
+			log.Debugf("Individual Auth: add individual pubkey auth for '%s'", host.Alias)
+		}
+	}
+
+	if host.Password != "" {
+		hostSSHAuths = append(hostSSHAuths, ssh.Password(host.Password))
+		log.Debugf("Individual Auth: add individual password for '%s'", host.Alias)
+	}
+
+	return append(hostSSHAuths, t.defaultSSHAuthMethods...)
+}
+
+// getHostPassword returns the real password of an inventory host.
+func (t *Task) getHostPassword(host *inventory.Host) string {
+	if host.Password == "" {
+		return getRealPass(t.defaultPass, host.Alias, "password")
+	}
+
+	return getRealPass(host.Password, host.Alias, "password")
 }
 
 func (t *Task) getInventoryHosts() ([]*inventory.Host, error) {
@@ -517,6 +722,8 @@ func (t *Task) getInventoryHosts() ([]*inventory.Host, error) {
 	if err := inventory.Parse(t.configFlags.Hosts.Inventory); err != nil {
 		return nil, err
 	}
+
+	t.resolveExcludedGroups()
 
 	if len(t.argHosts) == 0 {
 		fileHosts = inventory.GetAllHosts()

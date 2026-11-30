@@ -127,6 +127,12 @@ func GetHostsByGroup(groupName string) []*Host {
 	return groupHostsMap[groupName]
 }
 
+// GetGroupNames returns all host group names that defined in the inventory
+// file, including the implicit group of the hosts that have no group.
+func GetGroupNames() []string {
+	return groupOrder
+}
+
 // GetHostByAlias get host by its alias name(the first field).
 func GetHostByAlias(hostAlias string) *Host {
 	return aliasHostsMap[hostAlias]
