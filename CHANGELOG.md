@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Add flag `--excludes` (also `hosts.excludes` in the configuration file) to exclude target hosts by IP, hostname, alias, host pattern or host group. Entries that match no target host are reported as a warning.
+- Add flag `-E/--hosts.excludes` (also `hosts.excludes` in the configuration file) to exclude target hosts by IP, hostname, alias, host pattern or host group. Entries that match no target host are reported as a warning.
 
 ## [1.15.2]
 

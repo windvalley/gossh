@@ -25,6 +25,7 @@ package sshtask
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/windvalley/gossh/internal/pkg/configflags"
@@ -42,37 +43,35 @@ ws2 host=192.168.3.103
 db1 host=192.168.3.104
 `
 
-// newExcludeTestTask builds a Task with the given excludes. The inventory file
-// is only parsed when withInventory is true, so that group entries can be
-// resolved by isExcludedHost.
+// newExcludeTestTask builds a Task with the given excludes and prepares its
+// exclusion state. When withInventory is true an inventory file is written and
+// parsed too, so that inventory groups are resolvable.
 func newExcludeTestTask(t *testing.T, excludes []string, withInventory bool) *Task {
 	t.Helper()
 
 	cfg := configflags.New()
 	cfg.Hosts.Excludes = excludes
 
-	// Production expands host patterns in '--excludes' here.
+	// Production expands host patterns in '--hosts.excludes' here.
 	if err := cfg.Hosts.Complete(); err != nil {
 		t.Fatalf("complete hosts config: %v", err)
 	}
 
-	if !withInventory {
-		return &Task{configFlags: cfg}
-	}
+	if withInventory {
+		invFile := filepath.Join(t.TempDir(), "hosts.txt")
+		if err := os.WriteFile(invFile, []byte(testInventory), 0o600); err != nil {
+			t.Fatalf("write inventory: %v", err)
+		}
 
-	invFile := filepath.Join(t.TempDir(), "hosts.txt")
-	if err := os.WriteFile(invFile, []byte(testInventory), 0o600); err != nil {
-		t.Fatalf("write inventory: %v", err)
-	}
+		cfg.Hosts.Inventory = invFile
 
-	cfg.Hosts.Inventory = invFile
-
-	if err := inventory.Parse(invFile); err != nil {
-		t.Fatalf("parse inventory: %v", err)
+		if err := inventory.Parse(invFile); err != nil {
+			t.Fatalf("parse inventory: %v", err)
+		}
 	}
 
 	task := &Task{configFlags: cfg}
-	task.resolveExcludedGroups()
+	task.resolveExcludes()
 
 	return task
 }
@@ -227,22 +226,32 @@ func TestIsExcludedHostByGroup(t *testing.T) {
 func TestResolveExcludedGroups(t *testing.T) {
 	task := newExcludeTestTask(t, []string{"excltest_web", "192.168.3.101", "excltest_nope"}, true)
 
-	if len(task.excludedGroups) != 1 {
-		t.Fatalf("got %d resolved groups, want 1: %v", len(task.excludedGroups), task.excludedGroups)
+	// Only the members of 'excltest_web' are pre-expanded into excludedHosts,
+	// keyed by both their alias and their real host. A plain host entry and an
+	// unknown group name are not groups, so they add nothing here.
+	want := map[string]string{
+		"ws1":           "excltest_web",
+		"ws2":           "excltest_web",
+		"192.168.3.102": "excltest_web",
+		"192.168.3.103": "excltest_web",
 	}
 
-	if got, ok := task.excludedGroups["excltest_web"]; !ok || got != "excltest_web" {
-		t.Errorf("group 'excltest_web' is not resolved correctly: %v", task.excludedGroups)
+	if len(task.excludedHosts) != len(want) {
+		t.Fatalf("got %d excluded hosts, want %d: %v", len(task.excludedHosts), len(want), task.excludedHosts)
+	}
+
+	for host, entry := range want {
+		if got := task.excludedHosts[host]; got != entry {
+			t.Errorf("excludedHosts[%q] = %q, want %q", host, got, entry)
+		}
 	}
 }
 
 func TestResolveExcludedGroupsWithoutInventory(t *testing.T) {
 	task := newExcludeTestTask(t, []string{"excltest_web"}, false)
 
-	task.resolveExcludedGroups()
-
-	if len(task.excludedGroups) != 0 {
-		t.Errorf("got %d resolved groups without an inventory file, want 0", len(task.excludedGroups))
+	if len(task.excludedHosts) != 0 {
+		t.Errorf("got %d excluded hosts without an inventory file, want 0", len(task.excludedHosts))
 	}
 }
 
@@ -304,13 +313,19 @@ func TestUnmatchedExcludes(t *testing.T) {
 		t.Fatalf("getAllHosts: %v", err)
 	}
 
-	// web2 and the expanded pattern both match, nosuchhost matches nothing.
-	if !task.matchedExcludes["web2"] || !task.matchedExcludes["192.168.3.101"] {
-		t.Errorf("expected web2 and the expanded pattern to be marked as matched: %v", task.matchedExcludes)
+	// Every exclude entry except 'nosuchhost' matches a target host, so only it
+	// must be reported. The patterns were expanded by Hosts.Complete.
+	targets := []string{
+		"web1", "192.168.3.100",
+		"web2", "192.168.3.101",
+		"ws1", "192.168.3.102",
+		"ws2", "192.168.3.103",
+		"db1", "192.168.3.104",
 	}
 
-	if task.matchedExcludes["nosuchhost"] {
-		t.Errorf("entry 'nosuchhost' must not be marked as matched: %v", task.matchedExcludes)
+	unmatched := task.unmatchedExcludes(targets)
+	if len(unmatched) != 1 || unmatched[0] != "nosuchhost" {
+		t.Errorf("got unmatched excludes %v, want [nosuchhost]", unmatched)
 	}
 }
 
@@ -323,10 +338,8 @@ func TestIsExcludedHostMarksAllOverlappingEntries(t *testing.T) {
 
 	// Both entries describe the same host and must both count as matched,
 	// otherwise the unmatched-entry warning reports a false positive.
-	for _, entry := range []string{"web1", "192.168.3.100"} {
-		if !task.matchedExcludes[entry] {
-			t.Errorf("entry %q should be marked as matched, got %v", entry, task.matchedExcludes)
-		}
+	if unmatched := task.unmatchedExcludes([]string{"web1", "192.168.3.100"}); len(unmatched) != 0 {
+		t.Errorf("got unmatched excludes %v, want none", unmatched)
 	}
 }
 
@@ -338,18 +351,76 @@ func TestWarnUnmatchedExcludesOnlyOnce(t *testing.T) {
 		t.Fatalf("first getAllHosts: %v", err)
 	}
 
-	if !task.excludesWarned {
-		t.Fatal("expected the unmatched excludes to be reported once")
-	}
-
-	// Resolving the hosts again (as subcommand 'fetch' does per host) must not
-	// report the same warning again.
-	before := task.excludesWarned
+	// The second resolution, as subcommand 'fetch' performs per host, must stay
+	// consistent; sync.Once latches the warning itself.
 	if _, err := task.getAllHosts(); err != nil {
 		t.Fatalf("second getAllHosts: %v", err)
 	}
 
-	if task.excludesWarned != before {
-		t.Error("excludes warning state must stay latched")
+	warned := false
+	task.warnOnce.Do(func() { warned = true })
+
+	if warned {
+		t.Error("the unmatched-exclude warning must be emitted at most once")
+	}
+}
+
+// TestConcurrentGetAllHosts covers the subcommand 'fetch' path: batchssh calls
+// SSH() from multiple workers, and FetchTask.SSH() calls getAllHosts() for every
+// host. Run with -race to catch unsynchronized access to the exclusion state.
+func TestConcurrentGetAllHosts(t *testing.T) {
+	task := newExcludeTestTask(t, []string{"excltest_web", "192.168.3.999"}, true)
+	task.defaultUser = "tester"
+
+	const workers = 8
+
+	var wg sync.WaitGroup
+
+	wg.Add(workers)
+
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+
+			hosts, err := task.getAllHosts()
+			if err != nil {
+				t.Errorf("getAllHosts: %v", err)
+
+				return
+			}
+
+			// 'excltest_web' is excluded, leaving web1, web2 and db1.
+			if len(hosts) != 3 {
+				t.Errorf("got %d hosts concurrently, want 3", len(hosts))
+			}
+		}()
+	}
+
+	wg.Wait()
+}
+
+// TestExcludeByGroupWithoutExplicitPrepare guards the ordering between the
+// inventory parse and the group resolution: excluded group members must be
+// recognised even though resolveExcludes runs before any host is resolved.
+func TestExcludeByGroupWithoutExplicitPrepare(t *testing.T) {
+	task := newExcludeTestTask(t, []string{"excltest_web"}, true)
+	task.defaultUser = "tester"
+
+	task.excludesOnce = sync.Once{}
+	task.inventoryOnce = sync.Once{}
+
+	hosts, err := task.getAllHosts()
+	if err != nil {
+		t.Fatalf("getAllHosts: %v", err)
+	}
+
+	for _, v := range hosts {
+		if v.Alias == "ws1" || v.Alias == "ws2" {
+			t.Errorf("hosts of the excluded group must be skipped, got %q", v.Alias)
+		}
+	}
+
+	if len(hosts) != 3 {
+		t.Errorf("got %d hosts, want 3 (web1, web2, db1)", len(hosts))
 	}
 }

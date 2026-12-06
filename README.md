@@ -34,7 +34,7 @@ Feel free to open a new issue if you have any issues, questions or suggestions a
   Hosts/host-patterns/host-group-names as positional arguments separated by space.  
   Inventory file by flag `-i/--hosts.inventory` or from configuration file.
 
-- Exclude target hosts by flag `--excludes` (or `hosts.excludes` in the configuration file) with IP, hostname, alias, host pattern or host group, e.g. `--excludes 192.168.3.165,192.168.3.[166-168],webserver`.
+- Exclude target hosts by flag `-E/--hosts.excludes` (or `hosts.excludes` in the configuration file) with IP, hostname, alias, host pattern or host group, e.g. `-E 192.168.3.165,192.168.3.[166-168],webserver`.
 
 - Expand host patterns that from positional arguments or a inventory file to host list.
   Supported host patterns e.g.:
@@ -157,8 +157,8 @@ Flags:
   -i, --hosts.inventory string          file that holds the target hosts
   -P, --hosts.port int                  port of the target hosts (default 22)
   -l, --hosts.list                      outputs a list of target hosts, and does not do anything else
-      --excludes strings                hosts (IP, hostname, alias, host pattern or host group) to exclude from target hosts
-                                        (e.g. --excludes 192.168.3.165,host1,192.168.3.[166-168],webserver)
+  -E, --hosts.excludes strings          hosts (IP, hostname, alias, host pattern or host group) to exclude from target hosts
+                                        (e.g. -E 192.168.3.165,host1,192.168.3.[166-168],webserver)
   -s, --run.sudo                        use sudo to execute commands/script or fetch files/dirs
   -U, --run.as-user string              run via sudo as this user (default "root")
   -L, --run.lang string                 specify i18n while executing command

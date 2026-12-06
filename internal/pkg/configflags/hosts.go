@@ -37,8 +37,7 @@ const (
 	flagHostsFile     = "hosts.inventory"
 	flagHostsPort     = "hosts.port"
 	flagHostsList     = "hosts.list"
-	flagHostsExcludes = "excludes"
-	cfgHostsExcludes  = "hosts.excludes"
+	flagHostsExcludes = "hosts.excludes"
 )
 
 // Hosts ...
@@ -85,14 +84,14 @@ func (h *Hosts) AddFlagsTo(fs *pflag.FlagSet) {
 	fs.StringSliceVarP(
 		&h.Excludes,
 		flagHostsExcludes,
-		"",
+		"E",
 		h.Excludes,
 		`hosts (IP, hostname, alias, host pattern or host group) to exclude from target hosts
-(e.g. --excludes 192.168.3.165,host1,192.168.3.[166-168],webserver)`,
+(e.g. -E 192.168.3.165,host1,192.168.3.[166-168],webserver)`,
 	)
 
 	// Also allow the flag to be set by 'hosts.excludes' in the configuration file.
-	_ = viper.BindPFlag(cfgHostsExcludes, fs.Lookup(flagHostsExcludes))
+	_ = viper.BindPFlag(flagHostsExcludes, fs.Lookup(flagHostsExcludes))
 }
 
 // Complete ...
@@ -114,8 +113,9 @@ func (h *Hosts) Complete() error {
 }
 
 // expandExcludePattern expands the host patterns in an exclude entry to a host
-// list, so that '--excludes' accepts the same patterns as the target hosts.
-// Entries that are not a valid pattern are kept as-is and matched literally.
+// list, so that '--hosts.excludes' accepts the same patterns as the target
+// hosts. Entries that are not a valid pattern are kept as-is and matched
+// literally.
 func expandExcludePattern(item string) []string {
 	hosts, err := expandhost.PatternToHosts(item)
 	if err != nil || len(hosts) == 0 {

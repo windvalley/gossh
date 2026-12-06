@@ -29,6 +29,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-project-pkg/expandhost"
@@ -100,16 +101,29 @@ type Task struct {
 	// Hostname or IP or host pattern or host group from command line arguments.
 	argHosts []string
 
-	// Host groups that the exclude entries refer to, resolved once per task.
-	// The key is the lower-case exclude entry, the value is the real group name.
-	excludedGroups map[string]string
+	// excludes is the set of lower-case exclude entries from flag
+	// '-E/--hosts.excludes'. resolveExcludes builds it once before the hosts
+	// are resolved, and it is only read afterwards.
+	excludes map[string]bool
 
-	// Exclude entries that matched no host, reported after the hosts are resolved.
-	matchedExcludes map[string]bool
+	// excludedHosts maps a lower-case alias or host to the exclude entry that
+	// excluded it, for the members of excluded inventory groups.
+	excludedHosts map[string]string
 
-	// Whether the unmatched exclude entries have been reported already, so that
-	// the warning is printed once even if the hosts are resolved repeatedly.
-	excludesWarned bool
+	// excludesOnce makes the exclusion preparation safe and idempotent on the
+	// concurrent path, where subcommand 'fetch' resolves the hosts once per
+	// target host.
+	excludesOnce sync.Once
+
+	// warnOnce emits the unmatched-entry warning at most once per task.
+	warnOnce sync.Once
+
+	// inventoryOnce makes the inventory parse run exactly once. It matters
+	// because inventory.Parse writes package-level state.
+	inventoryOnce sync.Once
+
+	// inventoryErr keeps the error of the single inventory parse.
+	inventoryErr error
 
 	command    string
 	scriptFile string
@@ -387,13 +401,15 @@ func (t *Task) CheckErr() error {
 }
 
 func (t *Task) ListHosts() ([]string, error) {
+	t.resolveExcludes()
+
 	if t.configFlags.Hosts.Inventory == "" {
-		hosts, err := t.argHostsToList()
+		hosts, targets, err := t.argHostsToList()
 		if err != nil {
 			return nil, err
 		}
 
-		t.warnUnmatchedExcludes()
+		t.warnUnmatchedExcludes(t.unmatchedExcludes(targets))
 
 		return deDuplicate(hosts), nil
 	}
@@ -403,9 +419,14 @@ func (t *Task) ListHosts() ([]string, error) {
 		return nil, err
 	}
 
-	var hosts []string
+	var (
+		hosts   []string
+		targets []string
+	)
 
 	for _, v := range inventory.DeDuplHosts(targetHosts) {
+		targets = append(targets, v.Alias, v.Host)
+
 		if t.isExcludedHost(v.Alias, v.Host) {
 			continue
 		}
@@ -413,14 +434,18 @@ func (t *Task) ListHosts() ([]string, error) {
 		hosts = append(hosts, v.Alias)
 	}
 
-	t.warnUnmatchedExcludes()
+	t.warnUnmatchedExcludes(t.unmatchedExcludes(targets))
 
 	return hosts, nil
 }
 
-// argHostsToList expands the positional arguments to a host list.
-func (t *Task) argHostsToList() ([]string, error) {
-	var hosts []string
+// argHostsToList expands the positional arguments to a host list. It also
+// returns every host it examined, excluding the excluded ones.
+func (t *Task) argHostsToList() ([]string, []string, error) {
+	var (
+		hosts   []string
+		targets []string
+	)
 
 	for _, hostOrPattern := range t.argHosts {
 		hostOrPattern = strings.TrimSpace(hostOrPattern)
@@ -431,10 +456,12 @@ func (t *Task) argHostsToList() ([]string, error) {
 
 		hostList, err := expandhost.PatternToHosts(hostOrPattern)
 		if err != nil {
-			return nil, fmt.Errorf("invalid host pattern: %s", err)
+			return nil, nil, fmt.Errorf("invalid host pattern: %s", err)
 		}
 
 		for _, v := range hostList {
+			targets = append(targets, v)
+
 			if t.isExcludedHost(v, v) {
 				continue
 			}
@@ -443,119 +470,54 @@ func (t *Task) argHostsToList() ([]string, error) {
 		}
 	}
 
-	return hosts, nil
+	return hosts, targets, nil
 }
 
-// isExcludedHost reports whether the host is excluded by flag '--excludes'.
-// The exclude entries are host names, IPs, host patterns or inventory group
-// names, and are matched case-insensitively against both the alias and the
-// real host of the target.
-func (t *Task) isExcludedHost(alias, host string) bool {
-	excluded := false
+// resolveExcludes prepares the immutable exclusion state. It must run before
+// the hosts are resolved, and its result is only read from then on, which keeps
+// the concurrent resolution path of subcommand 'fetch' race-free.
+func (t *Task) resolveExcludes() {
+	t.excludesOnce.Do(func() {
+		t.excludes = make(map[string]bool, len(t.configFlags.Hosts.Excludes))
+		t.excludedHosts = make(map[string]string)
 
-	for _, v := range t.configFlags.Hosts.Excludes {
-		if strings.EqualFold(v, alias) || strings.EqualFold(v, host) {
-			t.markExcludeMatched(v)
-			excluded = true
-		}
-	}
-
-	if excluded {
-		log.Debugf("Host Excluded: '%s' is excluded by flag '--excludes'", alias)
-
-		return true
-	}
-
-	return t.isExcludedByGroup(host)
-}
-
-// markExcludeMatched records that an exclude entry matched a host.
-func (t *Task) markExcludeMatched(entry string) {
-	if t.matchedExcludes == nil {
-		t.matchedExcludes = make(map[string]bool)
-	}
-
-	t.matchedExcludes[strings.ToLower(entry)] = true
-}
-
-// warnUnmatchedExcludes reports the exclude entries that match no host, which
-// usually means a typo in flag '--excludes'.
-func (t *Task) warnUnmatchedExcludes() {
-	if t.excludesWarned {
-		return
-	}
-
-	t.excludesWarned = true
-
-	var unmatched []string
-
-	for _, v := range t.configFlags.Hosts.Excludes {
-		if t.matchedExcludes[strings.ToLower(v)] {
-			continue
+		for _, v := range t.configFlags.Hosts.Excludes {
+			t.excludes[strings.ToLower(v)] = true
 		}
 
-		if len(t.excludedGroups) != 0 {
-			if _, ok := t.excludedGroups[strings.ToLower(v)]; ok {
-				continue
-			}
+		// Inventory groups can only be resolved once the inventory is parsed.
+		if t.configFlags.Hosts.Inventory != "" {
+			t.parseInventory()
+			t.resolveExcludedGroups()
 		}
-
-		unmatched = append(unmatched, v)
-	}
-
-	if len(unmatched) != 0 {
-		log.Warnf(
-			"flag '--excludes': %d of %d entries matched no target host: %s",
-			len(unmatched),
-			len(t.configFlags.Hosts.Excludes),
-			strings.Join(unmatched, ", "),
-		)
-	}
+	})
 }
 
-// isExcludedByGroup reports whether the host belongs to a group that is
-// listed in flag '--excludes'.
-func (t *Task) isExcludedByGroup(host string) bool {
-	if len(t.excludedGroups) == 0 {
-		return false
-	}
-
-	excluded := false
-
-	for entry, groupName := range t.excludedGroups {
-		for _, v := range inventory.GetHostsByGroup(groupName) {
-			if strings.EqualFold(v.Alias, host) || strings.EqualFold(v.Host, host) {
-				t.markExcludeMatched(entry)
-				excluded = true
-
-				log.Debugf("Host Excluded: '%s' is excluded by group '%s' of flag '--excludes'", host, groupName)
-
-				break
-			}
-		}
-	}
-
-	return excluded
+// parseInventory parses the inventory file exactly once. The single parse
+// matters because inventory.Parse writes package-level state, while subcommand
+// 'fetch' resolves the hosts from concurrent workers.
+func (t *Task) parseInventory() {
+	t.inventoryOnce.Do(func() {
+		t.inventoryErr = inventory.Parse(t.configFlags.Hosts.Inventory)
+	})
 }
 
-// resolveExcludedGroups detects which exclude entries are inventory group
-// names, so that '--excludes' also accepts host groups.
+// resolveExcludedGroups expands the exclude entries that are inventory group
+// names into the members of those groups, so that '--hosts.excludes' also
+// accepts host groups.
 func (t *Task) resolveExcludedGroups() {
-	t.excludedGroups = make(map[string]string)
-
-	if t.configFlags.Hosts.Inventory == "" {
-		return
-	}
-
 	for _, v := range t.configFlags.Hosts.Excludes {
 		groupName, ok := findGroupName(v)
 		if !ok {
 			continue
 		}
 
-		t.excludedGroups[strings.ToLower(v)] = groupName
+		log.Debugf("Flag '--hosts.excludes': '%s' is a host group", v)
 
-		log.Debugf("Flag '--excludes': '%s' is a host group", v)
+		for _, host := range inventory.GetHostsByGroup(groupName) {
+			t.excludedHosts[strings.ToLower(host.Alias)] = v
+			t.excludedHosts[strings.ToLower(host.Host)] = v
+		}
 	}
 }
 
@@ -570,21 +532,99 @@ func findGroupName(name string) (string, bool) {
 	return "", false
 }
 
+// isExcludedHost reports whether the host is excluded by flag
+// '-E/--hosts.excludes'. The exclude entries are host names, IPs, host patterns
+// or inventory group names, and are matched case-insensitively against both the
+// alias and the real host of the target.
+//
+// It is read-only, so it is safe on the concurrent resolution path that
+// subcommand 'fetch' uses.
+func (t *Task) isExcludedHost(alias, host string) bool {
+	for _, v := range []string{alias, host} {
+		if t.excludes[strings.ToLower(v)] {
+			log.Debugf("Host Excluded: '%s' is excluded by flag '-E/--hosts.excludes'", alias)
+
+			return true
+		}
+	}
+
+	for _, v := range []string{alias, host} {
+		if entry, ok := t.excludedHosts[strings.ToLower(v)]; ok {
+			log.Debugf("Host Excluded: '%s' is excluded by host group '%s'", alias, entry)
+
+			return true
+		}
+	}
+
+	return false
+}
+
+// unmatchedExcludes returns the exclude entries that matched no target host in
+// the given resolution, which usually means a typo in flag
+// '-E/--hosts.excludes'. targets holds every alias and host that was examined.
+//
+// It returns a value instead of storing it, so the concurrent resolution path
+// of subcommand 'fetch' stays free of shared mutable state.
+func (t *Task) unmatchedExcludes(targets []string) []string {
+	matched := make(map[string]bool, len(t.configFlags.Hosts.Excludes))
+
+	for _, target := range targets {
+		key := strings.ToLower(target)
+
+		if _, ok := t.excludes[key]; ok {
+			matched[key] = true
+		}
+
+		if entry, ok := t.excludedHosts[key]; ok {
+			matched[strings.ToLower(entry)] = true
+		}
+	}
+
+	var unmatched []string
+
+	for _, v := range t.configFlags.Hosts.Excludes {
+		if !matched[strings.ToLower(v)] {
+			unmatched = append(unmatched, v)
+		}
+	}
+
+	return unmatched
+}
+
+// warnUnmatchedExcludes reports the exclude entries that match no host. The
+// warning is emitted at most once per task, across concurrent resolutions.
+func (t *Task) warnUnmatchedExcludes(unmatched []string) {
+	t.warnOnce.Do(func() {
+		if len(unmatched) == 0 {
+			return
+		}
+
+		log.Warnf(
+			"flag '-E/--hosts.excludes': %d of %d entries matched no target host: %s",
+			len(unmatched),
+			len(t.configFlags.Hosts.Excludes),
+			strings.Join(unmatched, ", "),
+		)
+	})
+}
+
 func (t *Task) getAllHosts() ([]*batchssh.Host, error) {
 	helpErr := errors.New(
 		"need target hosts, you can specify hosts file by flag '-i', provide host/pattern/group as positional arguments")
+
+	t.resolveExcludes()
 
 	if t.configFlags.Hosts.Inventory == "" {
 		if len(t.argHosts) == 0 {
 			return nil, helpErr
 		}
 
-		hosts, err := t.argHostsToSSHHosts()
+		hosts, targets, err := t.argHostsToSSHHosts()
 		if err != nil {
 			return nil, err
 		}
 
-		t.warnUnmatchedExcludes()
+		t.warnUnmatchedExcludes(t.unmatchedExcludes(targets))
 
 		return deDuplSSHHosts(hosts), nil
 	}
@@ -598,16 +638,21 @@ func (t *Task) getAllHosts() ([]*batchssh.Host, error) {
 		return nil, helpErr
 	}
 
-	hosts := t.inventoryHostsToSSHHosts(targetHosts)
+	hosts, targets := t.inventoryHostsToSSHHosts(targetHosts)
 
-	t.warnUnmatchedExcludes()
+	t.warnUnmatchedExcludes(t.unmatchedExcludes(targets))
 
 	return hosts, nil
 }
 
-// argHostsToSSHHosts builds the ssh hosts from the positional arguments.
-func (t *Task) argHostsToSSHHosts() ([]*batchssh.Host, error) {
-	var hosts []*batchssh.Host
+// argHostsToSSHHosts builds the ssh hosts from the positional arguments. It also
+// returns every alias and host it examined, excluding the excluded ones, so the
+// unmatched exclude entries can be reported.
+func (t *Task) argHostsToSSHHosts() ([]*batchssh.Host, []string, error) {
+	var (
+		hosts   []*batchssh.Host
+		targets []string
+	)
 
 	for _, hostOrPattern := range t.argHosts {
 		hostOrPattern = strings.TrimSpace(hostOrPattern)
@@ -618,10 +663,12 @@ func (t *Task) argHostsToSSHHosts() ([]*batchssh.Host, error) {
 
 		hostList, err := expandhost.PatternToHosts(hostOrPattern)
 		if err != nil {
-			return nil, fmt.Errorf("invalid host pattern: %s", err)
+			return nil, nil, fmt.Errorf("invalid host pattern: %s", err)
 		}
 
 		for _, v := range hostList {
+			targets = append(targets, v)
+
 			if t.isExcludedHost(v, v) {
 				continue
 			}
@@ -638,48 +685,62 @@ func (t *Task) argHostsToSSHHosts() ([]*batchssh.Host, error) {
 		}
 	}
 
-	return hosts, nil
+	return hosts, targets, nil
 }
 
-// inventoryHostsToSSHHosts builds the ssh hosts from the inventory hosts.
-func (t *Task) inventoryHostsToSSHHosts(targetHosts []*inventory.Host) []*batchssh.Host {
-	var hosts []*batchssh.Host
+// inventoryHostsToSSHHosts builds the ssh hosts from the inventory hosts. It
+// also returns every alias and host it examined so the unmatched exclude
+// entries can be reported.
+func (t *Task) inventoryHostsToSSHHosts(targetHosts []*inventory.Host) ([]*batchssh.Host, []string) {
+	var (
+		hosts   []*batchssh.Host
+		targets []string
+	)
 
 	for _, v := range inventory.DeDuplHosts(targetHosts) {
+		targets = append(targets, v.Alias, v.Host)
+
 		if t.isExcludedHost(v.Alias, v.Host) {
 			continue
 		}
 
-		applyInventoryHostDefaults(v, t.configFlags.Hosts.Port, t.defaultUser)
-
 		hosts = append(hosts, &batchssh.Host{
 			Alias:    v.Alias,
 			Host:     v.Host,
-			Port:     v.Port,
-			User:     v.User,
+			Port:     t.hostPort(v),
+			User:     t.hostUser(v),
 			Password: t.getHostPassword(v),
 			Keys:     v.Keys,
 			SSHAuths: t.getHostSSHAuths(v),
 		})
 	}
 
-	return hosts
+	return hosts, targets
 }
 
-// applyInventoryHostDefaults fills the host port and user with the flag values
-// when the inventory file does not define them.
-func applyInventoryHostDefaults(host *inventory.Host, defaultPort int, defaultUser string) {
-	if host.Port == 0 {
-		host.Port = defaultPort
-	} else {
+// hostPort returns the port of an inventory host, falling back to the flag
+// value when the inventory file does not define it. The inventory host is not
+// mutated, because it is shared by the concurrent resolution path.
+func (t *Task) hostPort(host *inventory.Host) int {
+	if host.Port != 0 {
 		log.Debugf("Host Info: individual port '%d' for '%s'", host.Port, host.Alias)
+
+		return host.Port
 	}
 
-	if host.User == "" {
-		host.User = defaultUser
-	} else {
+	return t.configFlags.Hosts.Port
+}
+
+// hostUser returns the login user of an inventory host, falling back to the
+// flag value when the inventory file does not define it.
+func (t *Task) hostUser(host *inventory.Host) string {
+	if host.User != "" {
 		log.Debugf("Host Info: individual user '%s' for '%s'", host.User, host.Alias)
+
+		return host.User
 	}
+
+	return t.defaultUser
 }
 
 // getHostSSHAuths returns the ssh auth methods for an inventory host.
@@ -719,11 +780,11 @@ func (t *Task) getHostPassword(host *inventory.Host) string {
 func (t *Task) getInventoryHosts() ([]*inventory.Host, error) {
 	var fileHosts []*inventory.Host
 
-	if err := inventory.Parse(t.configFlags.Hosts.Inventory); err != nil {
-		return nil, err
-	}
+	t.parseInventory()
 
-	t.resolveExcludedGroups()
+	if t.inventoryErr != nil {
+		return nil, t.inventoryErr
+	}
 
 	if len(t.argHosts) == 0 {
 		fileHosts = inventory.GetAllHosts()
