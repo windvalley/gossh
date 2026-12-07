@@ -46,6 +46,40 @@ var rootCmd = &cobra.Command{
 Gossh is a high-performance and high-concurrency ssh tool.
 It can efficiently manage tens of thousands of Linux server clusters.
 
+Inventory file format (flag '-i, --hosts.inventory'):
+
+  # hosts without a group
+  alias_name_node1 host=node1.sre.im
+  node100.sre.im
+
+  # hosts group
+  [webserver]
+  alias_name_node2 host=192.168.33.12 port=8022 user=vagrant password=123456 keys=~/.ssh/id_rsa passphrase=xxx
+  node[06-07].sre.im port=9022 user=lisi password=654321
+  node08.sre.im
+
+  # group variables for group webserver
+  [webserver:vars]
+  port=8033
+  user=wangwu
+
+  [dbserver]
+  192.168.1.10
+
+  # group project1 contains hosts of groups dbserver and webserver
+  [project1:children]
+  dbserver
+  webserver
+
+Notes:
+  - Available host variables: host, port, user, password, keys, passphrase.
+  - Variable priority: host entry > group vars > command flags.
+  - Host patterns are expanded automatically, e.g.:
+      10.16.0.[1-10]
+      foo[01-03].bar.com
+      foo[01-03,06,12-16].idc[1-3].[beijing,wuhan].bar.com
+  - Full documentation: https://github.com/windvalley/gossh/blob/main/docs/inventory.md
+
 Find more information at: https://github.com/windvalley/gossh`,
 }
 

@@ -73,6 +73,11 @@ hosts:
   # Default: 22
   port: {{ .Hosts.Port }}
 
+  # Hosts (IP, hostname, alias, host pattern or host group) to exclude from
+  # target hosts.
+  # Default: []
+  excludes: {{ .Hosts.Excludes }}
+
 run:
   # Use sudo to run task.
   # Default: false
